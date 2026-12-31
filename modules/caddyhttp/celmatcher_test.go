@@ -64,6 +64,49 @@ eqp31wM9il1n+guTNyxJd+FzVAH+hCZE5K+tCgVDdVFUlDEHHbS/wqb2PSIoouLV
 			wantResult:        true,
 		},
 		{
+			name: "client fingerprint is empty without a client certificate",
+			expression: &MatchExpression{
+				Expr: "{http.request.tls.client.fingerprint} != ''",
+			},
+			urlTarget:  "https://example.com/foo",
+			wantResult: false,
+		},
+		{
+			name: "client fingerprint is not empty with a client certificate",
+			expression: &MatchExpression{
+				Expr: "{http.request.tls.client.fingerprint} != ''",
+			},
+			clientCertificate: clientCert,
+			urlTarget:         "https://example.com/foo",
+			wantResult:        true,
+		},
+		{
+			name: "missing cookie placeholder is null",
+			expression: &MatchExpression{
+				Expr: "{http.request.cookie.foo} != null",
+			},
+			urlTarget:  "https://example.com/foo",
+			wantResult: false,
+		},
+		{
+			name: "present cookie placeholder is not null",
+			expression: &MatchExpression{
+				Expr: "{http.request.cookie.foo} != null",
+			},
+			urlTarget:  "https://example.com/foo",
+			httpHeader: &http.Header{"Cookie": []string{"foo=bar"}},
+			wantResult: true,
+		},
+		{
+			name: "empty cookie placeholder is not null",
+			expression: &MatchExpression{
+				Expr: "{http.request.cookie.foo} != null",
+			},
+			urlTarget:  "https://example.com/foo",
+			httpHeader: &http.Header{"Cookie": []string{"foo="}},
+			wantResult: true,
+		},
+		{
 			name: "header matches (MatchHeader)",
 			expression: &MatchExpression{
 				Expr: `header({'Field': 'foo'})`,

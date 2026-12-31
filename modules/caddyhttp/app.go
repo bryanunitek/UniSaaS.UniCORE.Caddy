@@ -96,6 +96,7 @@ func init() {
 // `{http.request.tls.proto_mutual}` | The negotiated next protocol was advertised by the server
 // `{http.request.tls.server_name}` | The server name requested by the client, if any
 // `{http.request.tls.ech}` | Whether ECH was offered by the client and accepted by the server
+// `{http.request.tls.curve}` | The negotiated key exchange mechanism (curve or group), if any
 // `{http.request.tls.client.fingerprint}` | The SHA256 checksum of the client certificate
 // `{http.request.tls.client.public_key}` | The public key of the client certificate.
 // `{http.request.tls.client.public_key_sha256}` | The SHA256 checksum of the client's public key.
@@ -655,6 +656,15 @@ func (app *App) Start() error {
 					}
 
 					if useTLS {
+						// HTTP/3 is on by default, but some networks don't support it (like fd, or
+						// from a plugin); that's only an error if no other protocol is served
+						if _, err := getHTTP3Network(listenAddr.Network); err != nil && (h1ok || h2ok || h2cok) {
+							app.logger.Info("HTTP/3 skipped because the network doesn't support it; remove h3 from this listener's protocols",
+								zap.String("network", listenAddr.Network),
+								zap.String("addr", hostport))
+							continue
+						}
+
 						// enable HTTP/3 if configured
 						app.logger.Info("enabling HTTP/3 listener", zap.String("addr", hostport))
 						if err := srv.serveHTTP3(listenAddr.At(portOffset), tlsCfg); err != nil {

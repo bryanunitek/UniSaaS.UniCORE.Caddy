@@ -590,6 +590,9 @@ func (s *Server) isHyphenatedVariant(key string) bool {
 
 var defaultProtocols = []string{"h1", "h2", "h3"}
 
+// errRejected marks a request whose method or host the server refused.
+var errRejected = errors.New("request rejected")
+
 var (
 	ServerHeader = "Caddy"
 	serverHeader = []string{ServerHeader}
@@ -669,7 +672,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer idleReader.HandlerDone()
 		r.Body = idleReader
-		w = &readDeadlineWriter{ResponseWriterWrapper: ResponseWriterWrapper{ResponseWriter: w}, reader: idleReader}
+		w = &readDeadlineWriter{ResponseWriter: w, reader: idleReader}
 	}
 	if s.WriteIdleTimeout > 0 {
 		idleWriter = &IdleTimeoutWriter{
@@ -805,7 +808,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = s.Errors.WithError(r, err)
 
 	var fields []zapcore.Field
-	if s.Errors != nil && len(s.Errors.Routes) > 0 {
+	// error routes may use the host, or rely on the root that normal routes set,
+	// so don't run them for a request that was rejected before routing
+	if s.Errors != nil && len(s.Errors.Routes) > 0 && !errors.Is(err, errRejected) {
 		// execute user-defined error handling route
 		if err2 := s.errorHandlerChain.ServeHTTP(w, r); err2 == nil {
 			// user's error route handled the error response successfully, so now just log the error
@@ -945,13 +950,25 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) error {
 				)
 			}
 		}
-		return HandlerError{StatusCode: http.StatusMethodNotAllowed}
+		return HandlerError{
+			Err:        fmt.Errorf("%w: method too long", errRejected),
+			StatusCode: http.StatusMethodNotAllowed,
+		}
+	}
+
+	// Methods are case-sensitive, so matchers don't treat "post" as POST, but
+	// many apps do. No common method has lowercase letters, so refuse them.
+	if strings.ToUpper(r.Method) != r.Method {
+		return HandlerError{
+			Err:        fmt.Errorf("%w: method %q must be uppercase", errRejected, r.Method),
+			StatusCode: http.StatusBadRequest,
+		}
 	}
 
 	// RFC 9112 section 3.2 requires rejecting HTTP/1.1 requests without Host.
 	if r.ProtoMajor == 1 && r.ProtoMinor == 1 && r.Host == "" {
 		return HandlerError{
-			Err:        errors.New("rfc9112 forbids empty Host"),
+			Err:        fmt.Errorf("%w: rfc9112 forbids empty Host", errRejected),
 			StatusCode: http.StatusBadRequest,
 		}
 	}
@@ -964,7 +981,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) error {
 	}
 	if !httpguts.ValidHostHeader(r.Host) || (host != "" && strings.Trim(host, ".") == "") {
 		return HandlerError{
-			Err:        errors.New("invalid host"),
+			Err:        fmt.Errorf("%w: invalid host", errRejected),
 			StatusCode: http.StatusBadRequest,
 		}
 	}
@@ -994,7 +1011,7 @@ func (s *Server) enforcementHandler(w http.ResponseWriter, r *http.Request, next
 		if err != nil {
 			hostname = r.Host // OK; probably lacked port
 		}
-		if !strings.EqualFold(r.TLS.ServerName, hostname) {
+		if !asciiEqualFold(r.TLS.ServerName, hostname) {
 			err := fmt.Errorf("strict host matching: TLS ServerName (%s) and HTTP Host (%s) values differ",
 				r.TLS.ServerName, hostname)
 			r.Close = true
@@ -1002,6 +1019,32 @@ func (s *Server) enforcementHandler(w http.ResponseWriter, r *http.Request, next
 		}
 	}
 	return next.ServeHTTP(w, r)
+}
+
+// asciiEqualFold reports whether s and t are equal, ASCII-case-insensitively.
+// The server name and the host are compared with it rather than with
+// strings.EqualFold, which folds Unicode: U+017F and U+212A are equal to 's'
+// and 'k' there, but caddytls matches connection policies on ASCII-lowercased
+// names and punycodes a server name that is not ASCII, so an SNI value holding
+// either rune selects a policy for a different name than it folds onto here.
+func asciiEqualFold(s, t string) bool {
+	if len(s) != len(t) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if asciiLower(s[i]) != asciiLower(t[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// asciiLower returns the ASCII lowercase version of b.
+func asciiLower(b byte) byte {
+	if 'A' <= b && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
 }
 
 // listenersUseAnyPortOtherThan returns true if there are any
@@ -1901,6 +1944,7 @@ func determineTrustedProxy(r *http.Request, s *Server) (bool, string) {
 	if err != nil {
 		return false, ""
 	}
+	ipAddr = ipAddr.Unmap()
 
 	// Check if the client is a trusted proxy
 	if s.trustedProxies == nil {
@@ -1948,25 +1992,30 @@ func trustedRealClientIP(r *http.Request, headers []string, clientIP string) str
 
 	// Get first valid left-most IP address
 	for part := range allValues {
-		// Some proxies may retain the port number, so split if possible
-		host, _, err := net.SplitHostPort(part)
-		if err != nil {
-			host = part
-		}
-
-		// Remove any zone identifier from the IP address
-		host, _, _ = strings.Cut(strings.TrimSpace(host), "%")
-
-		// Parse the IP address
-		ipAddr, err := netip.ParseAddr(host)
+		ipAddr, err := parseClientIPHeaderPart(part)
 		if err != nil {
 			continue
 		}
-		return ipAddr.String()
+		return ipAddr.Unmap().String()
 	}
 
 	// We didn't find a valid IP
 	return clientIP
+}
+
+// parseClientIPHeaderPart parses one entry of a comma-separated client IP
+// header, like "1.2.3.4" or " [2001:db8::1]:443", ignoring any spaces, brackets,
+// port and zone. Callers skip entries that don't parse and may then use an
+// earlier one, which the client can forge, so this accepts every form that a
+// trusted proxy is likely to write.
+func parseClientIPHeaderPart(part string) (netip.Addr, error) {
+	part = strings.TrimSpace(part)
+	host, _, err := net.SplitHostPort(part)
+	if err != nil {
+		host = strings.Trim(part, "[]") // no port
+	}
+	host, _, _ = strings.Cut(strings.TrimSpace(host), "%") // strip zone
+	return netip.ParseAddr(host)
 }
 
 // strictUntrustedClientIp iterates through the list of client IP headers,
@@ -1978,20 +2027,11 @@ func strictUntrustedClientIp(r *http.Request, headers []string, trusted []netip.
 		parts := strings.Split(strings.Join(r.Header.Values(headerName), ","), ",")
 
 		for _, part := range slices.Backward(parts) {
-			// Some proxies may retain the port number, so split if possible
-			host, _, err := net.SplitHostPort(part)
-			if err != nil {
-				host = part
-			}
-
-			// Remove any zone identifier from the IP address
-			host, _, _ = strings.Cut(strings.TrimSpace(host), "%")
-
-			// Parse the IP address
-			ipAddr, err := netip.ParseAddr(host)
+			ipAddr, err := parseClientIPHeaderPart(part)
 			if err != nil {
 				continue
 			}
+			ipAddr = ipAddr.Unmap()
 			if !isTrustedClientIP(ipAddr, trusted) {
 				return ipAddr.String()
 			}

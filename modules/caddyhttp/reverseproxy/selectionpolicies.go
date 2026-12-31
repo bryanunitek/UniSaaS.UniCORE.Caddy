@@ -498,7 +498,7 @@ func (s *QueryHashSelection) Provision(ctx caddy.Context) error {
 }
 
 // Select returns an available host, if any.
-func (s QueryHashSelection) Select(pool UpstreamPool, req *http.Request, _ http.ResponseWriter) *Upstream {
+func (s QueryHashSelection) Select(pool UpstreamPool, req *http.Request, w http.ResponseWriter) *Upstream {
 	// Since the query may have multiple values for the same key,
 	// we'll join them to avoid a problem where the user can control
 	// the upstream that the request goes to by sending multiple values
@@ -508,7 +508,7 @@ func (s QueryHashSelection) Select(pool UpstreamPool, req *http.Request, _ http.
 	// different request, because the order of the values is significant.
 	vals := strings.Join(req.URL.Query()[s.Key], ",")
 	if vals == "" {
-		return s.fallback.Select(pool, req, nil)
+		return s.fallback.Select(pool, req, w)
 	}
 	return hostByHashing(pool, vals)
 }
@@ -579,7 +579,7 @@ func (s *HeaderHashSelection) Provision(ctx caddy.Context) error {
 }
 
 // Select returns an available host, if any.
-func (s HeaderHashSelection) Select(pool UpstreamPool, req *http.Request, _ http.ResponseWriter) *Upstream {
+func (s HeaderHashSelection) Select(pool UpstreamPool, req *http.Request, w http.ResponseWriter) *Upstream {
 	// The Host header should be obtained from the req.Host field
 	// since net/http removes it from the header map.
 	if s.Field == "Host" && req.Host != "" {
@@ -588,7 +588,7 @@ func (s HeaderHashSelection) Select(pool UpstreamPool, req *http.Request, _ http
 
 	val := req.Header.Get(s.Field)
 	if val == "" {
-		return s.fallback.Select(pool, req, nil)
+		return s.fallback.Select(pool, req, w)
 	}
 	return hostByHashing(pool, val)
 }
@@ -764,8 +764,9 @@ func (s *CookieHashSelection) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			if err != nil {
 				return d.Errf("invalid duration: %s", d.Val())
 			}
-			if maxAge <= 0 {
-				return d.Errf("invalid duration: %s, max_age should be non-zero and positive", d.Val())
+			if maxAge < time.Second {
+				// it's sent in seconds, so 0 would make it a session cookie
+				return d.Errf("invalid duration: %s, max_age must be at least 1s", d.Val())
 			}
 			if d.NextArg() {
 				return d.ArgErr()
@@ -868,9 +869,7 @@ func hostByHashing(pool []*Upstream, s string) *Upstream {
 
 // hash calculates a fast hash based on s.
 func hash(s string) uint64 {
-	h := xxhash.New()
-	_, _ = h.Write([]byte(s))
-	return h.Sum64()
+	return xxhash.Sum64String(s)
 }
 
 func loadFallbackPolicy(d *caddyfile.Dispenser) (json.RawMessage, error) {
@@ -907,7 +906,9 @@ var (
 
 	_ caddy.Provisioner = (*RandomChoiceSelection)(nil)
 	_ caddy.Provisioner = (*WeightedRoundRobinSelection)(nil)
+	_ caddy.Provisioner = (*CookieHashSelection)(nil)
 
 	_ caddyfile.Unmarshaler = (*RandomChoiceSelection)(nil)
 	_ caddyfile.Unmarshaler = (*WeightedRoundRobinSelection)(nil)
+	_ caddyfile.Unmarshaler = (*CookieHashSelection)(nil)
 )

@@ -20,6 +20,9 @@ import (
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type recordCB struct {
@@ -87,7 +90,7 @@ func newPassiveHandler(t *testing.T, maxFails int, failDuration time.Duration) (
 func provisionedStaticUpstream(t *testing.T, h *Handler, addr string) (*Upstream, func()) {
 	t.Helper()
 	u := &Upstream{Dial: addr}
-	h.provisionUpstream(u, false)
+	h.provisionUpstreams(UpstreamPool{u}, false)
 	return u, func() { _, _ = hosts.Delete(addr) }
 }
 
@@ -96,7 +99,7 @@ func provisionedStaticUpstream(t *testing.T, h *Handler, addr string) (*Upstream
 func provisionedDynamicUpstream(t *testing.T, h *Handler, addr string) (*Upstream, func()) {
 	t.Helper()
 	u := &Upstream{Dial: addr}
-	h.provisionUpstream(u, true)
+	h.provisionUpstreams(UpstreamPool{u}, true)
 	return u, func() {
 		dynamicHostsMu.Lock()
 		delete(dynamicHosts, addr)
@@ -263,7 +266,7 @@ func TestStaticUpstreamRecoversAfterFailDuration(t *testing.T) {
 }
 
 // TestStaticUpstreamHealthPersistedAcrossReprovisioning verifies that static
-// upstreams share a Host via the UsagePool, so a second call to provisionUpstream
+// upstreams share a Host via the UsagePool, so a second call to provisionUpstreams
 // for the same address (as happens on config reload) sees the accumulated state.
 func TestStaticUpstreamHealthPersistedAcrossReprovisioning(t *testing.T) {
 	resetDynamicHosts()
@@ -338,7 +341,7 @@ func TestDynamicUpstreamFailCountPersistedBetweenRequests(t *testing.T) {
 
 	// --- first request ---
 	u1 := &Upstream{Dial: "10.3.0.3:80"}
-	h.provisionUpstream(u1, true)
+	h.provisionUpstreams(UpstreamPool{u1}, true)
 	h.countFailure(u1)
 
 	if u1.Host.Fails() != 1 {
@@ -350,7 +353,7 @@ func TestDynamicUpstreamFailCountPersistedBetweenRequests(t *testing.T) {
 
 	// --- second request: brand-new *Upstream struct, same dial address ---
 	u2 := &Upstream{Dial: "10.3.0.3:80"}
-	h.provisionUpstream(u2, true)
+	h.provisionUpstreams(UpstreamPool{u2}, true)
 
 	if u1.Host != u2.Host {
 		t.Fatal("expected both requests to share the same *Host pointer from dynamicHosts")
@@ -391,7 +394,7 @@ func TestDynamicUpstreamRecoveryAfterFailDuration(t *testing.T) {
 
 	// Re-provision (as a new request would) to get fresh *Upstream with policy set.
 	u2 := &Upstream{Dial: "10.3.0.4:80"}
-	h.provisionUpstream(u2, true)
+	h.provisionUpstreams(UpstreamPool{u2}, true)
 
 	if !u2.Healthy() {
 		t.Errorf("dynamic upstream should recover to healthy after FailDuration, Fails=%d", u2.Host.Fails())
@@ -429,5 +432,28 @@ func TestDynamicUpstreamMaxRequestsFromUnhealthyRequestCount(t *testing.T) {
 	_ = u.Host.countRequest(1)
 	if !u.Full() {
 		t.Error("upstream should be full at UnhealthyRequestCount concurrent requests")
+	}
+}
+
+// TestCountFailureLogsWithPassiveLoggerWhenActiveIsNil verifies that
+// countFailure logs errors using the passive health check logger instead of
+// dereferencing a nil Active health check logger.
+func TestCountFailureLogsWithPassiveLoggerWhenActiveIsNil(t *testing.T) {
+	resetDynamicHosts()
+	h, cancel := newPassiveHandler(t, 1, time.Millisecond)
+	defer cancel()
+	core, logs := observer.New(zapcore.ErrorLevel)
+	h.HealthChecks.Passive.logger = zap.New(core)
+
+	u, cleanup := provisionedStaticUpstream(t, h, "10.9.0.1:80")
+	defer cleanup()
+
+	// Drive fails negative so countFail(1) returns an error and triggers logging.
+	u.Host.fails.Store(-2)
+	h.countFailure(u)
+
+	entries := logs.FilterMessage("could not count failure").All()
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 'could not count failure' log entry, got %d", len(entries))
 	}
 }

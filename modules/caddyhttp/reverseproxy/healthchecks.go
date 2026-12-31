@@ -424,7 +424,9 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 	// the deprecated Path option
 	if h.HealthChecks.Active.uri != nil {
 		u.Path = h.HealthChecks.Active.uri.Path
+		u.RawPath = h.HealthChecks.Active.uri.RawPath
 		u.RawQuery = h.HealthChecks.Active.uri.RawQuery
+		u.ForceQuery = h.HealthChecks.Active.uri.ForceQuery
 	} else {
 		u.Path = h.HealthChecks.Active.Path
 	}
@@ -481,7 +483,7 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 		if upstream.activeHealthFails() >= h.HealthChecks.Active.Fails {
 			// dispatch an event that the host newly became unhealthy
 			if upstream.setHealthy(false) {
-				h.events.Emit(h.ctx, "unhealthy", map[string]any{"host": hostAddr})
+				h.events.Emit(h.ctx, "unhealthy", map[string]any{"host": hostAddr, "addr": networkAddr})
 				upstream.resetHealth()
 			}
 		}
@@ -504,7 +506,7 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 				if c := h.HealthChecks.Active.logger.Check(zapcore.InfoLevel, "host is up"); c != nil {
 					c.Write(zap.String("host", hostAddr))
 				}
-				h.events.Emit(h.ctx, "healthy", map[string]any{"host": hostAddr})
+				h.events.Emit(h.ctx, "healthy", map[string]any{"host": hostAddr, "addr": networkAddr})
 				upstream.resetHealth()
 			}
 		}
@@ -603,7 +605,7 @@ func (h *Handler) countFailure(upstream *Upstream) {
 	// count failure immediately
 	err := upstream.Host.countFail(1)
 	if err != nil {
-		if c := h.HealthChecks.Active.logger.Check(zapcore.ErrorLevel, "could not count failure"); c != nil {
+		if c := h.HealthChecks.Passive.logger.Check(zapcore.ErrorLevel, "could not count failure"); c != nil {
 			c.Write(
 				zap.String("host", upstream.Dial),
 				zap.Error(err),
@@ -616,7 +618,7 @@ func (h *Handler) countFailure(upstream *Upstream) {
 	go func(host *Host, failDuration time.Duration) {
 		defer func() {
 			if err := recover(); err != nil {
-				if c := h.HealthChecks.Active.logger.Check(zapcore.ErrorLevel, "passive health check failure forgetter panicked"); c != nil {
+				if c := h.HealthChecks.Passive.logger.Check(zapcore.ErrorLevel, "passive health check failure forgetter panicked"); c != nil {
 					c.Write(
 						zap.Any("error", err),
 						zap.ByteString("stack", debug.Stack()),
@@ -634,7 +636,7 @@ func (h *Handler) countFailure(upstream *Upstream) {
 		}
 		err := host.countFail(-1)
 		if err != nil {
-			if c := h.HealthChecks.Active.logger.Check(zapcore.ErrorLevel, "could not forget failure"); c != nil {
+			if c := h.HealthChecks.Passive.logger.Check(zapcore.ErrorLevel, "could not forget failure"); c != nil {
 				c.Write(
 					zap.String("host", upstream.Dial),
 					zap.Error(err),

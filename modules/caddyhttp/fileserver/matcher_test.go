@@ -462,6 +462,35 @@ func TestPHPFileMatcher(t *testing.T) {
 	}
 }
 
+// The remainder after a split isn't globbed, so glob characters in it must not stay escaped.
+func TestSplitRemainderKeepsGlobCharacters(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "index.php"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	remainders := []string{"/a[b]", "/what?", "/2*3"}
+	if runtime.GOOS != "windows" { // where backslashes are path separators
+		remainders = append(remainders, `/a\b`, `/a\[b`)
+	}
+	for _, want := range remainders {
+		m := &MatchFile{
+			fsmap:     &filesystems.FileSystemMap{},
+			Root:      root,
+			TryFiles:  []string{"{http.request.uri.path}"},
+			SplitPath: []string{".php"},
+		}
+		req := &http.Request{URL: &url.URL{Path: "/index.php" + want}}
+		repl := caddyhttp.NewTestReplacer(req)
+		if matched, err := m.MatchWithError(req); err != nil || !matched {
+			t.Errorf("%s: matched=%t, error=%v", want, matched, err)
+			continue
+		}
+		if got, _ := repl.Get("http.matchers.file.remainder"); got != want {
+			t.Errorf("got remainder %q, want %q", got, want)
+		}
+	}
+}
+
 func TestFirstSplit(t *testing.T) {
 	m := MatchFile{
 		SplitPath: []string{".php"},
@@ -818,6 +847,15 @@ func TestLiteralGlobNameMatchesOnlyAsFallback(t *testing.T) {
 			matched:      true,
 			expectedPath: "/a[b].txt",
 		},
+		{
+			// the remainder must be unescaped too
+			tryFiles:          []string{"{http.request.uri.path}"},
+			policy:            tryPolicyFirstExistFallback,
+			path:              "/absent.php/a[b]",
+			matched:           true,
+			expectedPath:      "/absent.php",
+			expectedRemainder: "/a[b]",
+		},
 	} {
 		m := &MatchFile{
 			fsmap:     &filesystems.FileSystemMap{},
@@ -950,5 +988,42 @@ func BenchmarkFileMatcher(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestMatchFileIndexPlaceholder(t *testing.T) {
+	for _, tc := range []struct {
+		policy   string
+		tryFiles []string
+		want     int
+	}{
+		{"", []string{"foo.txt", "missing.txt"}, 0},
+		{"", []string{"missing.txt", "foo.txt"}, 1},
+		{"", []string{"missing.txt", "fo[o].txt"}, 1},
+		{tryPolicyFirstExistFallback, []string{"missing.txt", "absent.txt"}, 1},
+		{tryPolicyLargestSize, []string{"missing.txt", "foo.txt"}, 1},
+		{tryPolicySmallestSize, []string{"missing.txt", "foo.txt"}, 1},
+		{tryPolicyMostRecentlyMod, []string{"missing.txt", "foo.txt"}, 1},
+	} {
+		if runtime.GOOS == "windows" && strings.Contains(tc.tryFiles[1], "[") {
+			continue
+		}
+
+		m := &MatchFile{
+			fsmap:     &filesystems.FileSystemMap{},
+			Root:      "./testdata",
+			TryPolicy: tc.policy,
+			TryFiles:  tc.tryFiles,
+		}
+		req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+		repl := caddyhttp.NewTestReplacer(req)
+
+		if ok, err := m.MatchWithError(req); !ok || err != nil {
+			t.Errorf("%q %v: got match %t, error %v", tc.policy, tc.tryFiles, ok, err)
+			continue
+		}
+		if got, _ := repl.Get("http.matchers.file.index"); got != tc.want {
+			t.Errorf("%q %v: got index %v, want %d", tc.policy, tc.tryFiles, got, tc.want)
+		}
 	}
 }

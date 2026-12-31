@@ -32,6 +32,9 @@ func TestMissingCookiePlaceholder(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req = req.WithContext(context.WithValue(req.Context(), VarsCtxKey, map[string]any{}))
 	repl := NewTestReplacer(req)
+	if value, known := repl.Get("http.request.cookie.session"); !known || value != nil {
+		t.Fatalf("Get(missing cookie) = %#v, %v; want nil, known", value, known)
+	}
 	const input = "before-{http.request.cookie.session}-after"
 	if got := repl.ReplaceKnown(input, ""); got != "before--after" {
 		t.Fatalf("missing cookie = %q, want %q", got, "before--after")
@@ -47,7 +50,7 @@ func TestTLSPlaceholdersWithoutTLS(t *testing.T) {
 	req = req.WithContext(context.WithValue(req.Context(), VarsCtxKey, map[string]any{}))
 	repl := NewTestReplacer(req)
 	for _, field := range []string{
-		"version", "cipher_suite", "resumed", "proto", "proto_mutual", "server_name", "ech",
+		"version", "cipher_suite", "resumed", "proto", "proto_mutual", "server_name", "ech", "curve",
 		"client.fingerprint", "client.public_key", "client.public_key_sha256",
 		"client.issuer", "client.serial", "client.subject", "client.certificate_pem", "client.certificate_der_base64",
 		"client.san.dns_names", "client.san.emails", "client.san.ips", "client.san.uris",
@@ -63,6 +66,25 @@ func TestTLSPlaceholdersWithoutTLS(t *testing.T) {
 				t.Fatalf("replacement = %q, want %q", got, "before--after")
 			}
 		})
+	}
+}
+
+func TestTLSCurvePlaceholder(t *testing.T) {
+	for curve, expected := range map[tls.CurveID]string{
+		0:                  "", // no key exchange was recorded
+		tls.X25519MLKEM768: "X25519MLKEM768",
+		tls.X25519:         "X25519",
+		tls.CurveP256:      "CurveP256",
+		tls.CurveP384:      "CurveP384",
+		tls.CurveP521:      "CurveP521",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.TLS = &tls.ConnectionState{CurveID: curve}
+		req = req.WithContext(context.WithValue(req.Context(), VarsCtxKey, map[string]any{}))
+		value, known := NewTestReplacer(req).Get("http.request.tls.curve")
+		if !known || caddy.ToString(value) != expected {
+			t.Errorf("curve %d: expected %q, got %v (known: %t)", curve, expected, value, known)
+		}
 	}
 }
 
@@ -123,6 +145,7 @@ eqp31wM9il1n+guTNyxJd+FzVAH+hCZE5K+tCgVDdVFUlDEHHbS/wqb2PSIoouLV
 		HandshakeComplete:          true,
 		ServerName:                 "example.com",
 		CipherSuite:                tls.TLS_AES_256_GCM_SHA384,
+		CurveID:                    tls.X25519MLKEM768,
 		PeerCertificates:           []*x509.Certificate{cert},
 		NegotiatedProtocol:         "h2",
 		NegotiatedProtocolIsMutual: true,
@@ -251,6 +274,10 @@ eqp31wM9il1n+guTNyxJd+FzVAH+hCZE5K+tCgVDdVFUlDEHHbS/wqb2PSIoouLV
 		{
 			get:    "http.request.tls.cipher_suite",
 			expect: "TLS_AES_256_GCM_SHA384",
+		},
+		{
+			get:    "http.request.tls.curve",
+			expect: "X25519MLKEM768",
 		},
 		{
 			get:    "http.request.tls.proto",
@@ -458,6 +485,34 @@ func TestRequestBodyPlaceholderErrorScoping(t *testing.T) {
 			var maxErr *http.MaxBytesError
 			if !errors.As(err, &maxErr) {
 				t.Error("the marker must unwrap to the MaxBytesError")
+			}
+		})
+	}
+}
+
+func TestTLSClientPlaceholdersWithoutClientCert(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.TLS = &tls.ConnectionState{
+		Version:           tls.VersionTLS13,
+		HandshakeComplete: true,
+		ServerName:        "example.com",
+		CipherSuite:       tls.TLS_AES_256_GCM_SHA384,
+	}
+	req = req.WithContext(context.WithValue(req.Context(), VarsCtxKey, map[string]any{}))
+	repl := NewTestReplacer(req)
+	for _, field := range []string{
+		"client.fingerprint", "client.public_key", "client.public_key_sha256",
+		"client.issuer", "client.serial", "client.subject",
+		"client.certificate_pem", "client.certificate_der_base64",
+	} {
+		t.Run(field, func(t *testing.T) {
+			key := "http.request.tls." + field
+			value, known := repl.Get(key)
+			if !known || caddy.ToString(value) != "" {
+				t.Fatalf("Get(%q) = %v, %v; want empty, known", key, value, known)
+			}
+			if got := repl.ReplaceKnown("before-{"+key+"}-after", ""); got != "before--after" {
+				t.Fatalf("replacement = %q, want %q", got, "before--after")
 			}
 		})
 	}

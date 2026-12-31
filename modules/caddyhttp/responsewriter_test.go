@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -245,6 +247,9 @@ func TestResponseRecorderSwitchingProtocolsIsHijackAware(t *testing.T) {
 	}
 	defer conn.Close()
 
+	if err := http.NewResponseController(rr).Flush(); !errors.Is(err, http.ErrHijacked) {
+		t.Fatalf("Flush() after hijack = %v, want http.ErrHijacked", err)
+	}
 	if rr.Buffered() {
 		t.Fatal("hijacked response should not remain buffered")
 	}
@@ -501,5 +506,82 @@ func TestRecordHijackedStatus(t *testing.T) {
 	}
 	if inner.status != 0 {
 		t.Errorf("WriteHeader(%d) called on inner writer; hijack must not write again", inner.status)
+	}
+}
+
+type readerOnly struct{ io.Reader }
+
+func TestResponseWriterWrapperReadFromConcurrent(t *testing.T) {
+	const size = 64*1024 + 7
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Go(func() {
+			payload := bytes.Repeat([]byte{byte(g + 1)}, size)
+			for range 20 {
+				var dst baseRespWriter
+				w := &ResponseWriterWrapper{ResponseWriter: &dst}
+				n, err := w.ReadFrom(&readerOnly{bytes.NewReader(payload)})
+				if err != nil {
+					t.Errorf("ReadFrom() err = %v", err)
+					return
+				}
+				if n != size || !bytes.Equal(dst, payload) {
+					t.Errorf("ReadFrom() copied %d bytes (want %d), data mismatch", n, size)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func BenchmarkResponseWriterWrapperReadFrom(b *testing.B) {
+	payload := make([]byte, 64*1024)
+	rec := httptest.NewRecorder()
+	rec.Body = nil
+	rec.WriteHeader(http.StatusOK)
+
+	rww := &ResponseWriterWrapper{ResponseWriter: rec}
+	var br bytes.Reader
+	src := &readerOnly{&br}
+
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	for b.Loop() {
+		br.Reset(payload)
+		if _, err := rww.ReadFrom(src); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// A proxy may write a WebSocket close message while it is still copying.
+func TestHijackedConnConcurrentWrites(t *testing.T) {
+	underlying := newHijackRespWriter()
+	client, server := net.Pipe()
+	underlying.conn = server
+	go io.Copy(io.Discard, client) //nolint:errcheck
+	defer client.Close()
+
+	rec := NewResponseRecorder(underlying, nil, nil)
+	conn, _, err := http.NewResponseController(rec).Hijack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			for range 100 {
+				if _, err := conn.Write([]byte("hello")); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if rec.Size() != 1000 {
+		t.Errorf("Size() = %d, want 1000", rec.Size())
 	}
 }

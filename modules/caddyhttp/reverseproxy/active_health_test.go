@@ -54,7 +54,7 @@ func newActiveHandler(t *testing.T, addr, uri string, fails int) (*Handler, *Ups
 			},
 		},
 	}
-	h.provisionUpstream(u, false)
+	h.provisionUpstreams(UpstreamPool{u}, false)
 	if err := h.HealthChecks.Active.Provision(caddyCtx, h); err != nil {
 		t.Fatalf("provisioning active health checks: %v", err)
 	}
@@ -273,5 +273,92 @@ func TestActiveHealthCheckSchemeUsesHealthCheckPort(t *testing.T) {
 				t.Errorf("health check URL = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestActiveHealthCheckURIPreservesEscapedPathAndQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		uri  string
+		want string
+	}{
+		{name: "escaped slash with query", uri: "/ready/a%2Fb?x=1", want: "/ready/a%2Fb?x=1"},
+		{name: "lowercase escaped slash", uri: "/ready/a%2fb", want: "/ready/a%2fb"},
+		{name: "explicit empty query", uri: "/ready?", want: "/ready?"},
+		{name: "escaped slash with empty query", uri: "/ready/a%2Fb?", want: "/ready/a%2Fb?"},
+		{name: "bare empty query", uri: "?", want: "/?"},
+		{name: "encoded space", uri: "/ready%20now", want: "/ready%20now"},
+		{name: "plain path", uri: "/ready/a/b", want: "/ready/a/b"},
+		{name: "escaped query value", uri: "/ready?x=a%2Fb", want: "/ready?x=a%2Fb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetDynamicHosts()
+			defer drainHostsPool()
+
+			var gotURI atomic.Value
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotURI.Store(r.RequestURI)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			addr := strings.TrimPrefix(srv.URL, "http://")
+			h, u, cancel := newActiveHandler(t, addr, tc.uri, 1)
+			defer cancel()
+
+			runActiveHealthCheck(t, h, u)
+
+			if got, _ := gotURI.Load().(string); got != tc.want {
+				t.Errorf("health check RequestURI = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+type eventRecorder struct{ events []caddy.Event }
+
+func (er *eventRecorder) Handle(_ context.Context, e caddy.Event) error {
+	er.events = append(er.events, e)
+	return nil
+}
+
+func TestActiveHealthEventsIncludeAddr(t *testing.T) {
+	resetDynamicHosts()
+	defer drainHostsPool()
+
+	var status atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(status.Load()))
+	}))
+	defer srv.Close()
+
+	// for unix sockets, the host is only a stand-in
+	const addr = "unix//run/app.sock"
+	host := srv.Listener.Addr().String()
+	h, u, cancel := newActiveHandler(t, addr, "/health", 1)
+	defer cancel()
+	rec := new(eventRecorder)
+	if err := h.events.Subscribe(&caddyevents.Subscription{Handlers: []caddyevents.Handler{rec}}); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, tc := range []struct {
+		status int32
+		event  string
+	}{
+		{http.StatusInternalServerError, "unhealthy"},
+		{http.StatusOK, "healthy"},
+	} {
+		status.Store(tc.status)
+		if err := h.doActiveHealthCheck(DialInfo{}, host, addr, u); err != nil {
+			t.Fatal(err)
+		}
+		if len(rec.events) != i+1 {
+			t.Fatalf("got %d events, want %d", len(rec.events), i+1)
+		}
+		e := rec.events[i]
+		if e.Name() != tc.event || e.Data["host"] != host || e.Data["addr"] != addr {
+			t.Errorf("got event %s with %v, want %s with host %s and addr %s", e.Name(), e.Data, tc.event, host, addr)
+		}
 	}
 }

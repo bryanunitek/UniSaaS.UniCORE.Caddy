@@ -138,3 +138,57 @@ func TestStaticResponseHeadersStillReplaceKnownPlaceholders(t *testing.T) {
 		t.Errorf("X-Var header = %q, want %q (real placeholders must still expand)", got, want)
 	}
 }
+
+func TestStaticResponseEscapesHTML(t *testing.T) {
+	const body = `<a href="{testvar}">{testvar}</a><style>p{color:red}</style>`
+	for i, tc := range []struct {
+		headers  http.Header
+		expected string
+	}{
+		{
+			headers:  http.Header{"content-type": []string{"text/html; charset=utf-8"}},
+			expected: `<a href="&#34;&gt;&amp;&#123;&#123;1}}">&#34;&gt;&amp;&#123;&#123;1}}</a><style>p{color:red}</style>`,
+		},
+		{
+			headers:  http.Header{"Content-Type": []string{"text/plain"}},
+			expected: `<a href="">&{{1}}">">&{{1}}</a><style>p{color:red}</style>`,
+		},
+		{
+			expected: `<a href="">&{{1}}">">&{{1}}</a><style>p{color:red}</style>`,
+		},
+	} {
+		r := fakeRequest()
+		repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+		repl.Set("testvar", `">&{{1}}`)
+		w := httptest.NewRecorder()
+
+		if err := (StaticResponse{Headers: tc.headers, Body: body}).ServeHTTP(w, r, nil); err != nil {
+			t.Errorf("Test %d: unexpected error: %v", i, err)
+		}
+		if actual := w.Body.String(); actual != tc.expected {
+			t.Errorf("Test %d: expected %q, got %q", i, tc.expected, actual)
+		}
+	}
+}
+
+func TestStaticResponseMinimalJSONContentType(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want string
+	}{
+		{body: `{}`, want: "application/json"},
+		{body: `[]`, want: "application/json"},
+		{body: `{"a":1}`, want: "application/json"},
+		{body: `hi`, want: "text/plain; charset=utf-8"},
+	} {
+		r := fakeRequest()
+		w := httptest.NewRecorder()
+		s := StaticResponse{Body: tc.body}
+		if err := s.ServeHTTP(w, r, nil); err != nil {
+			t.Fatalf("body %q: unexpected error: %v", tc.body, err)
+		}
+		if got := w.Result().Header.Get("Content-Type"); got != tc.want {
+			t.Errorf("body %q: Content-Type = %q, want %q", tc.body, got, tc.want)
+		}
+	}
+}

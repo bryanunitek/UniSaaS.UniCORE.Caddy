@@ -22,9 +22,19 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"sync"
+	"sync/atomic"
 
 	"github.com/caddyserver/caddy/v2"
 )
+
+const readFromBufSize = 32 * 1024
+
+var readFromBufPool = sync.Pool{
+	New: func() any {
+		return new([readFromBufSize]byte)
+	},
+}
 
 // ResponseWriterWrapper wraps an underlying ResponseWriter and
 // promotes its Pusher method as well. To use this type, embed
@@ -46,13 +56,15 @@ func (rww *ResponseWriterWrapper) Push(target string, opts *http.PushOptions) er
 }
 
 // ReadFrom implements io.ReaderFrom. It retries to use io.ReaderFrom if available,
-// then fallback to io.Copy.
+// then fallback to io.CopyBuffer.
 // see: https://github.com/caddyserver/caddy/issues/6546
 func (rww *ResponseWriterWrapper) ReadFrom(r io.Reader) (n int64, err error) {
 	if rf, ok := rww.ResponseWriter.(io.ReaderFrom); ok {
 		return rf.ReadFrom(r)
 	}
-	return io.Copy(rww.ResponseWriter, r)
+	bufp := readFromBufPool.Get().(*[readFromBufSize]byte)
+	defer readFromBufPool.Put(bufp)
+	return io.CopyBuffer(rww.ResponseWriter, r, bufp[:])
 }
 
 // Unwrap returns the underlying ResponseWriter, necessary for
@@ -143,7 +155,10 @@ type responseRecorder struct {
 	hijacked     bool
 	detached     bool
 
-	readSize *int
+	// hijackedSize is atomic because a proxy may write a WebSocket
+	// close message to the connection while it is still copying to it
+	hijackedSize atomic.Int64
+	readSize     *int
 }
 
 // NewResponseRecorder returns a new ResponseRecorder that can be
@@ -281,7 +296,7 @@ func (rr *responseRecorder) Status() int {
 // Size returns the number of bytes written,
 // not including the response headers.
 func (rr *responseRecorder) Size() int {
-	return rr.size
+	return rr.size + int(rr.hijackedSize.Load())
 }
 
 // Buffer returns the body buffer that rr was created with.
@@ -323,6 +338,11 @@ func (rr *responseRecorder) WriteResponse() error {
 // FlushError will suppress actual flushing if the response is buffered. See:
 // https://github.com/caddyserver/caddy/issues/6144
 func (rr *responseRecorder) FlushError() error {
+	// After a hijack the underlying writer is gone; net/http's FlushError
+	// dereferences a nil bufio.Writer instead of reporting the hijack.
+	if rr.hijacked {
+		return http.ErrHijacked
+	}
 	if rr.stream {
 		//nolint:bodyclose
 		return http.NewResponseController(rr.ResponseWriterWrapper).Flush()
@@ -399,13 +419,13 @@ func (hc *hijackedConn) WriteTo(w io.Writer) (int64, error) {
 
 func (hc *hijackedConn) Write(p []byte) (int, error) {
 	n, err := hc.Conn.Write(p)
-	hc.rr.size += n
+	hc.rr.hijackedSize.Add(int64(n))
 	return n, err
 }
 
 func (hc *hijackedConn) ReadFrom(r io.Reader) (int64, error) {
 	n, err := io.Copy(hc.Conn, r)
-	hc.rr.size += int(n)
+	hc.rr.hijackedSize.Add(n)
 	return n, err
 }
 

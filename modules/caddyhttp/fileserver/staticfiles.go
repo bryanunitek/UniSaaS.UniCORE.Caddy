@@ -23,6 +23,7 @@ import (
 	weakrand "math/rand/v2"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -184,6 +185,9 @@ type FileServer struct {
 
 	fsmap caddy.FileSystems
 
+	// true if no Hide entry needs the replacer, so Hide can be used as is
+	hideStatic bool
+
 	logger *zap.Logger
 }
 
@@ -230,8 +234,14 @@ func (fsrv *FileServer) Provision(ctx caddy.Context) error {
 
 	// for hide paths that are static (i.e. no placeholders), we can transform them into
 	// absolute paths before the server starts for very slight performance improvement
+	fsrv.hideStatic = true
 	for i, h := range fsrv.Hide {
-		if !strings.Contains(h, "{") && strings.Contains(h, separator) {
+		// the replacer also unescapes "\}", so look for both braces
+		if strings.ContainsAny(h, "{}") {
+			fsrv.hideStatic = false
+			continue
+		}
+		if strings.Contains(h, separator) {
 			if abs, err := caddy.FastAbs(h); err == nil {
 				fsrv.Hide[i] = abs
 			}
@@ -303,7 +313,10 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 
 	filesToHide := fsrv.transformHidePaths(repl)
 
-	root := repl.ReplaceAll(fsrv.Root, ".")
+	root, err := caddyhttp.ExpandRoot(r, fsrv.Root, ".")
+	if err != nil {
+		return caddyhttp.Error(http.StatusBadRequest, err)
+	}
 	fsName := repl.ReplaceAll(fsrv.FileSystem, "")
 
 	fileSystem, ok := fsrv.fsmap.Get(fsName)
@@ -704,9 +717,12 @@ func (fsrv *FileServer) mapDirOpenError(fileSystem fs.FS, originalErr error, nam
 }
 
 // transformHidePaths performs replacements for all the elements of fsrv.Hide and
-// makes them absolute paths (if they contain a path separator), then returns a
-// new list of the transformed values.
+// makes them absolute paths (if they contain a path separator), then returns the
+// transformed values. The returned list must not be modified.
 func (fsrv *FileServer) transformHidePaths(repl *caddy.Replacer) []string {
+	if fsrv.hideStatic {
+		return fsrv.Hide
+	}
 	hide := make([]string, len(fsrv.Hide))
 	for i := range fsrv.Hide {
 		hide[i] = repl.ReplaceAll(fsrv.Hide[i], "")
@@ -846,13 +862,14 @@ func calculateEtag(d os.FileInfo) string {
 	if !usefulModTime(mtime) {
 		return ""
 	}
-	var sb strings.Builder
-	sb.WriteRune('"')
-	sb.WriteString(strconv.FormatInt(mtime.UnixNano(), 36))
-	sb.WriteRune('-')
-	sb.WriteString(strconv.FormatInt(d.Size(), 36))
-	sb.WriteRune('"')
-	return sb.String()
+	// Two base-36 int64 values, a separator and quotes need at most 31 bytes.
+	var buf [32]byte
+	b := append(buf[:0], '"')
+	b = strconv.AppendInt(b, mtime.UnixNano(), 36)
+	b = append(b, '-')
+	b = strconv.AppendInt(b, d.Size(), 36)
+	b = append(b, '"')
+	return string(b)
 }
 
 // Finds the first corresponding etag file for a given file in the file system and return its content
@@ -878,15 +895,18 @@ func (fsrv *FileServer) getEtagFromFile(fileSystem fs.FS, filename string) (stri
 // redirect performs a redirect to a given path. The 'toPath' parameter
 // MUST be solely a path, and MUST NOT include a query.
 func redirect(w http.ResponseWriter, r *http.Request, toPath string) error {
-	for strings.HasPrefix(toPath, "//") {
+	toURL := &url.URL{Path: toPath}
+	for strings.HasPrefix(toURL.Path, "//") {
 		// prevent path-based open redirects
-		toPath = strings.TrimPrefix(toPath, "/")
+		toURL.Path = strings.TrimPrefix(toURL.Path, "/")
 	}
 	// preserve the query string if present
-	if r.URL.RawQuery != "" {
-		toPath += "?" + r.URL.RawQuery
-	}
-	http.Redirect(w, r, toPath, http.StatusPermanentRedirect) //nolint:gosec // toPath is a same-origin path and leading // is stripped above
+	toURL.RawQuery = r.URL.RawQuery
+
+	// String escapes the path, including backslashes, which browsers treat
+	// as slashes. With leading double slashes also stripped above, the
+	// redirect always stays on the same origin.
+	http.Redirect(w, r, toURL.String(), http.StatusPermanentRedirect) //nolint:gosec
 	return nil
 }
 

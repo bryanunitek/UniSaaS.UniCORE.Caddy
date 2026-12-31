@@ -2,9 +2,11 @@ package logging
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
+	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
 	"github.com/caddyserver/caddy/v2"
@@ -269,6 +271,42 @@ func TestSetCookieFilterInvalidHeaderPassesThrough(t *testing.T) {
 	outval := out.Interface.(internal.LoggableStringArray)
 	if outval[0] != "not-a-cookie" {
 		t.Fatalf("invalid Set-Cookie line should pass through unchanged: got %q", outval[0])
+	}
+}
+
+func TestSetCookieFilterValueRejectedByParser(t *testing.T) {
+	f := SetCookieFilter{[]cookieFilterAction{
+		{replaceAction, "session", "REDACTED"},
+		{hashAction, "token", ""},
+		{deleteAction, "prefs", ""},
+	}}
+
+	// browsers accept these values, but http.ParseSetCookie rejects them
+	out := f.Filter(zapcore.Field{Interface: internal.LoggableStringArray{
+		`session={"id":"secret"}; Path=/; HttpOnly`,
+		`token=secret\x; Path=/`,
+		`prefs=sécret; Path=/`,
+		`other={"a":1}; Path=/`,
+		`session= "a\b" ; Path=/`,
+		`session=""; Path=/`,
+		`session`,
+	}})
+	outval := out.Interface.(internal.LoggableStringArray)
+	expected := internal.LoggableStringArray{
+		`session=REDACTED; Path=/; HttpOnly`,
+		"token=" + hash(`secret\x`) + "; Path=/",
+		`other={"a":1}; Path=/`,
+		`session= "REDACTED" ; Path=/`,
+		`session="REDACTED"; Path=/`,
+		`session`,
+	}
+	if len(outval) != len(expected) {
+		t.Fatalf("unexpected number of Set-Cookie values: got %q, want %q", outval, expected)
+	}
+	for i := range expected {
+		if outval[i] != expected[i] {
+			t.Fatalf("Set-Cookie entry %d has not been filtered correctly: got %q, want %q", i, outval[i], expected[i])
+		}
 	}
 }
 
@@ -592,5 +630,31 @@ func TestMultiRegexpFilterOverlappingPatterns(t *testing.T) {
 	expected := "my-SENSITIVE-end"
 	if out.String != expected {
 		t.Fatalf("field has not been filtered correctly: got %s, expected %s", out.String, expected)
+	}
+}
+
+type testObject map[string]string
+
+func (o testObject) MarshalLogObject(enc zapcore.ObjectEncoder) error {
+	for k, v := range o {
+		enc.AddString(k, v)
+	}
+	return nil
+}
+
+func TestFilterEncoderNestedObjectInTreeEncoder(t *testing.T) {
+	tree := zapcore.NewMapObjectEncoder()
+	fe := FilterEncoder{
+		Fields:  map[string]LogFieldFilter{"request>remote_ip": DeleteFilter{}},
+		wrapped: asEncoder(tree),
+	}
+
+	zap.Object("request", testObject{"remote_ip": "192.0.2.1", "host": "example.com"}).AddTo(fe)
+
+	if len(tree.Fields) != 1 {
+		t.Fatalf("expected only the request object at the top level, got %v", tree.Fields)
+	}
+	if got := tree.Fields["request"]; !reflect.DeepEqual(got, map[string]any{"host": "example.com"}) {
+		t.Errorf("unexpected request object %v", got)
 	}
 }
